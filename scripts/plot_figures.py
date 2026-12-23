@@ -12,13 +12,18 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-MODES = ["epoll_block", "sigio_spin", "sigio_block", "uintr_spin", "uintr_block"]
+MODES = [
+    "epoll_block", "sigio_spin", "sigio_block", "uintr_spin", "uintr_block",
+    "uring_spin", "uring_block",
+]
 LABELS = {
     "epoll_block": "epoll\nblock",
     "sigio_spin": "SIGIO\nspin",
     "sigio_block": "SIGIO\nblock",
     "uintr_spin": "UINTR\nspin",
     "uintr_block": "UINTR\nblock",
+    "uring_spin": "io_uring\nspin",
+    "uring_block": "io_uring\nblock",
 }
 COLORS = {
     "epoll_block": "#2e8b57",
@@ -26,6 +31,8 @@ COLORS = {
     "sigio_block": "#ffb347",
     "uintr_spin": "#1f5aa6",
     "uintr_block": "#4a90e2",
+    "uring_spin": "#6a3d9a",
+    "uring_block": "#b39ddb",
 }
 
 
@@ -55,7 +62,7 @@ def plot_core_latency(summary_path, out_path):
     pairs = sorted({p for p, _ in rows}, key=lambda x: tuple(int(v) for v in x.split("/")))
     metrics = [("notify", "notify_p50_ns", "notify_p99_ns"),
                ("data", "data_p50_ns", "data_p99_ns")]
-    fig, axes = plt.subplots(2, 2, figsize=(10.5, 7.0))
+    fig, axes = plt.subplots(2, 2, figsize=(13.0, 7.0))
     for col, pair in enumerate(pairs[:2]):
         for row, (label, p50_key, p99_key) in enumerate(metrics):
             ax = axes[row, col]
@@ -77,8 +84,8 @@ def plot_core_latency(summary_path, out_path):
                    edgecolor=colors, alpha=0.55, hatch="//", label="p99",
                    yerr=p99_std, capsize=4, error_kw={"elinewidth": 1.2})
             ax.set_xticks(x)
-            ax.set_xticklabels([LABELS[m] for m in MODES], fontsize=7)
-            ax.set_title(f"CPU {pair}: {label} latency (3 reps, mean ± std)", fontsize=10)
+            ax.set_xticklabels([LABELS[m] for m in MODES], fontsize=6.5)
+            ax.set_title(f"CPU {pair}: {label} latency (reps, mean ± std)", fontsize=10)
             ax.set_ylabel("latency (us)", fontsize=8)
             ax.grid(axis="y", alpha=0.3)
             ax.legend(fontsize=6, loc="upper right")
@@ -114,7 +121,7 @@ def plot_core_cdf(results_root, pairs, out_path):
 def plot_throughput(summary_path, out_path):
     rows = list(csv.DictReader(open(summary_path, newline="", encoding="utf-8")))
     payloads = sorted({int(r["payload"]) for r in rows})
-    fig, axes = plt.subplots(1, len(payloads), figsize=(11, 3.5))
+    fig, axes = plt.subplots(1, len(payloads), figsize=(15, 3.8))
     if len(payloads) == 1:
         axes = [axes]
     for ax, payload in zip(axes, payloads):
@@ -133,7 +140,7 @@ def plot_throughput(summary_path, out_path):
         for xi, m in zip(x, means):
             ax.text(xi, m, f"{m:.1f}", ha="center", va="bottom", fontsize=6)
         ax.set_xticks(x)
-        ax.set_xticklabels(labels, fontsize=7)
+        ax.set_xticklabels(labels, fontsize=6.5)
         ax.set_title(f"Payload = {payload} B", fontsize=9)
         ax.set_ylabel("throughput (MiB/s)", fontsize=8)
         ax.grid(axis="y", alpha=0.3)

@@ -12,7 +12,7 @@ OUT_FIELDS = [
     "mib_s_min", "mib_s_max", "msg_s_mean", "notify_per_msg",
     "wait_per_msg", "recv_per_msg", "user_us_mean", "sys_us_mean",
 ]
-MODE_ORDER = {"epoll": 0, "sigio": 1, "uintr": 2}
+MODE_ORDER = {"epoll": 0, "sigio": 1, "uintr": 2, "uring": 3}
 STATE_ORDER = {"spin": 0, "block": 1}
 
 

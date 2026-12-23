@@ -1,25 +1,18 @@
 # 测试程序与脚本使用说明
 
-本仓库用于对比 Linux 下 `epoll`、`SIGIO` 和 `UINTR` 三种 TCP 就绪通知机制，包含低延迟基准、持续吞吐量基准及配套脚本。`uring` 为目标中的可选扩展。
+本仓库用于对比 Linux 下 `epoll`、`SIGIO`、`UINTR` 和 `io_uring` 四种 TCP 就绪通知机制，包含低延迟基准、持续吞吐量基准及配套脚本。
 
 ## 1. 环境与构建
 
 要求：
 
-- Linux 内核已启用 UINTR（运行 UINTR 测试时需 `/proc/sys/kernel/uintr_mode` 为 `1`，否则 UINTR 程序返回 `SKIP`，退出码 `77`）；
+- [Linux 内核](https://github.com/XIPCAcc/uintr-linux-kernel-official/commit/97a79d23dc851a6d9082dddfd5203ce80185f80c) 已启用 UINTR（运行 UINTR 测试时需 `/proc/sys/kernel/uintr_mode` 为 `1`，否则 UINTR 程序返回 `SKIP`，退出码 `77`）；
 - gcc 支持 `-muintr`；
-- 绘图脚本需要 Python 3 与 matplotlib。
 
 构建全部程序：
 
 ```bash
-cd /home/zwp/uintr-tcp-eval
-make
-```
-
-清理并重新构建：
-
-```bash
+cd uintr-tcp-eval
 make clean && make
 ```
 
@@ -39,7 +32,7 @@ make clean && make
 | `build/bench_epoll` | `epoll_wait` + `recv` | `block` |
 | `build/bench_sigio` | `SIGIO` / 实时信号 + `recv` | `spin` |
 | `build/bench_uintr` | UINTR + `recv` | `spin` |
-| `build/bench_uring` | `io_uring` `POLL_ADD` + `recv`（可选扩展） | `block` |
+| `build/bench_uring` | `io_uring` `POLL_ADD` + `recv` | `block` |
 
 ### 2.2 通用参数
 
@@ -78,6 +71,12 @@ make clean && make
 
 ./build/bench_uintr --state block --rounds 2000 --payload 64 \
   --tx-cpu 0 --rx-cpu 1 --out results/uintr_block.csv
+
+./build/bench_uring --state spin --rounds 2000 --payload 64 \
+  --tx-cpu 0 --rx-cpu 1 --out results/uring_spin.csv
+
+./build/bench_uring --state block --rounds 2000 --payload 64 \
+  --tx-cpu 0 --rx-cpu 1 --out results/uring_block.csv
 ```
 
 突发合并测试（32 条消息/轮，500 轮）：
@@ -121,7 +120,7 @@ round,valid,notify_cycles,fetch_cycles,notify_ns,data_ns,notifications,bytes
 - `build/bench_tput_epoll`
 - `build/bench_tput_sigio`
 - `build/bench_tput_uintr`
-- `build/bench_tput_uring`（可选扩展）
+- `build/bench_tput_uring`
 
 ### 3.2 参数
 
@@ -155,6 +154,12 @@ round,valid,notify_cycles,fetch_cycles,notify_ns,data_ns,notifications,bytes
 
 ./build/bench_tput_uintr --state block --payload 64 --bytes 33554432 \
   --tx-cpu 0 --rx-cpu 1
+
+./build/bench_tput_uring --state spin --payload 64 --bytes 33554432 \
+  --tx-cpu 0 --rx-cpu 1
+
+./build/bench_tput_uring --state block --payload 64 --bytes 33554432 \
+  --tx-cpu 0 --rx-cpu 1
 ```
 
 日志包含发送方和接收方的 `throughput_MiB_s`、`throughput_msg_s`、`recv_calls`、`wait_calls`、`notify_count`、`user_us`、`sys_us`，末尾输出 `result: OK bytes_received=... messages=...`。
@@ -173,7 +178,7 @@ round,valid,notify_cycles,fetch_cycles,notify_ns,data_ns,notifications,bytes
 
 默认配置：
 
-- 5 个配置：`epoll block`、`SIGIO spin`、`SIGIO block`、`UINTR spin`、`UINTR block`
+- 7 个配置：`epoll block`、`SIGIO spin`、`SIGIO block`、`UINTR spin`、`UINTR block`、`io_uring spin`、`io_uring block`
 - CPU 对：`0/1`、`6/7`
 - 每对 3 次重复 × 2000 轮，payload 64 B
 
@@ -221,7 +226,7 @@ RESULTS_ROOT=/tmp/core_try REPS=1 ROUNDS=100 CPU_PAIRS="0:1" \
 ```bash
 RESULTS_ROOT=results \
 TX_CPU=0 RX_CPU=1 \
-MODE_SPECS="epoll:block sigio:spin sigio:block uintr:spin uintr:block" \
+MODE_SPECS="epoll:block sigio:spin sigio:block uintr:spin uintr:block uring:spin uring:block" \
 ./scripts/run_throughput.sh
 ```
 

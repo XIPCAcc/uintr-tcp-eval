@@ -6,7 +6,10 @@ import os
 import statistics
 
 
-MODE_ORDER = ["epoll_block", "sigio_spin", "sigio_block", "uintr_spin", "uintr_block"]
+MODE_ORDER = [
+    "epoll_block", "sigio_spin", "sigio_block", "uintr_spin", "uintr_block",
+    "uring_spin", "uring_block",
+]
 OUT_FIELDS = [
     "cpu_pair", "rep", "mode", "valid_rounds", "bad_rounds",
     "notify_p50_ns", "notify_p99_ns", "data_p50_ns", "data_p99_ns",

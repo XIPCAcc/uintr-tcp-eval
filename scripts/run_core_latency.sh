@@ -11,9 +11,9 @@ PAYLOAD="${PAYLOAD:-64}"
 TIMEOUT_MS="${TIMEOUT_MS:-5000}"
 CPU_PAIRS="${CPU_PAIRS:-0:1 6:7}"
 TIMEOUT_SEC="${TIMEOUT_SEC:-120}"
-MODE_SPECS="epoll:block sigio:spin sigio:block uintr:spin uintr:block"
+MODE_SPECS="${MODE_SPECS:-epoll:block sigio:spin sigio:block uintr:spin uintr:block uring:spin uring:block}"
 
-for mode in epoll sigio uintr; do
+for mode in epoll sigio uintr uring; do
 	if [ ! -x "$BINDIR/bench_$mode" ]; then
 		echo "benchmark binary not found: $BINDIR/bench_$mode (run 'make' first)" >&2
 		exit 1

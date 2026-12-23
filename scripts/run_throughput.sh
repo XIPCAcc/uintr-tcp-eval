@@ -11,7 +11,7 @@ TX_CPU="${TX_CPU:-0}"
 RX_CPU="${RX_CPU:-1}"
 NOISE="${NOISE:-0}"
 NOISE_CPU="${NOISE_CPU:-}"
-MODE_SPECS="${MODE_SPECS:-epoll:block sigio:spin sigio:block uintr:spin uintr:block}"
+MODE_SPECS="${MODE_SPECS:-epoll:block sigio:spin sigio:block uintr:spin uintr:block uring:spin uring:block}"
 
 mkdir -p "$RESULTS_ROOT"
 failed=0
