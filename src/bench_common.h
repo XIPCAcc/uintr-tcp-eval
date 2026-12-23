@@ -135,6 +135,8 @@ int get_allowed_cpus(int *first, int *second);
 int read_uintr_mode_sysctl(void);
 int make_listener(unsigned short *port);
 int connect_client(unsigned short port);
+int epoll_reader_create(int fd);
+int epoll_reader_wait(int epfd, int timeout_ms);
 void set_nodelay(int fd);
 void set_rcvtimeo(int fd, int ms);
 void proc_stat_get(struct proc_stat *s);

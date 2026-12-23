@@ -132,7 +132,9 @@ static int run_receiver(int fd, const struct cfg *cfg, struct shm *sh)
 	uint64_t stat_recv = 0, stat_wait = 0;
 	char *buf;
 	int uvec_fd = -1;
+	int epfd = -1;
 	int have_uintr = 0, failed = 0;
+	bool epoll_block = cfg->state == RX_BLOCK;
 	int i;
 
 	if (total > TOTAL_BYTES_MAX) {
@@ -146,9 +148,15 @@ static int run_receiver(int fd, const struct cfg *cfg, struct shm *sh)
 	}
 
 	rx_shm_init(sh);
-	{
-		unsigned int hflags = (cfg->state == RX_BLOCK) ?
-			UINTR_HANDLER_FLAG_WAITING_RECEIVER : 0;
+	if (epoll_block) {
+		epfd = epoll_reader_create(fd);
+		if (epfd < 0) {
+			perror("epoll_reader_create");
+			failed = 1;
+			goto out;
+		}
+	} else {
+		unsigned int hflags = 0;
 		int r = setup_uintr(fd, &uvec_fd, hflags);
 
 		if (r == 2) {
@@ -165,7 +173,7 @@ static int run_receiver(int fd, const struct cfg *cfg, struct shm *sh)
 	proc_stat_get(&p0);
 
 	for (i = 0; i < cfg->rounds; i++) {
-		bool hold = cfg->hold && cfg->burst > 1;
+		bool hold = !epoll_block && cfg->hold && cfg->burst > 1;
 		uint64_t t_notify = 0, t_fetch = 0;
 		uint32_t notif_count = 0;
 		int ok = 1;
@@ -174,7 +182,19 @@ static int run_receiver(int fd, const struct cfg *cfg, struct shm *sh)
 			_clui();
 		rx_round_begin(sh, i);
 
-		if (hold) {
+		if (epoll_block) {
+			int n = epoll_reader_wait(epfd, cfg->timeout_ms);
+
+			stat_wait++;
+			if (n <= 0) {
+				fprintf(stderr, "epoll_wait block: %s\n",
+					n == 0 ? "timeout" : strerror(errno));
+				ok = 0;
+			} else {
+				t_notify = rdtsc_now();
+				notif_count = 1;
+			}
+		} else if (hold) {
 			if (wait_ge(&sh->burst_sent, i + 1, "burst_sent") < 0) {
 				ok = 0;
 			} else {
@@ -182,52 +202,20 @@ static int run_receiver(int fd, const struct cfg *cfg, struct shm *sh)
 				if (spin_wait_notified(sh, "uintr") < 0)
 					ok = 0;
 			}
-		} else if (cfg->state == RX_SPIN) {
-			if (spin_wait_notified(sh, "uintr") < 0)
-				ok = 0;
-		} else {
-			/*
-			 * Indefinite blocking wait (same variant exercised
-			 * by selftests/uintr/syscall_wait_indefinite.c).
-			 * Hold CLUI across the user-space check and the
-			 * syscall so a notification arriving in that window
-			 * cannot run its handler and then let us sleep.
-			 */
-			long ret;
-
-			_clui();
-			if (!__atomic_load_n(&sh->notified, __ATOMIC_ACQUIRE)) {
-				ret = sys_uintr_wait(UINTR_WAIT_INDEFINITE, 0);
-				stat_wait++;
-				_stui();
-				if (ret == -1 && errno == EINTR) {
-					if (spin_wait_notified(sh, "uintr") < 0)
-						ok = 0;
-				} else {
-					if (ret < 0)
-						fprintf(stderr,
-							"uintr_wait: %s\n",
-							strerror(errno));
-					else
-						fprintf(stderr,
-							"uintr_wait: unexpected return %ld\n",
-							ret);
-					ok = 0;
-				}
-			} else {
-				_stui();
-			}
+		} else if (spin_wait_notified(sh, "uintr") < 0) {
+			ok = 0;
 		}
 
 		if (ok) {
-			t_notify = sh->t_notify[i];
+			if (!epoll_block)
+				t_notify = sh->t_notify[i];
 			if (recv_exact_blocking(fd, buf, total, NULL, &t_fetch,
 						&stat_recv) < 0)
 				ok = 0;
 		}
-		if (ok && cfg->burst > 1 && !hold)
+		if (ok && !epoll_block && cfg->burst > 1 && !hold)
 			quiesce_notifications(sh);
-		if (ok)
+		if (ok && !epoll_block)
 			notif_count = (uint32_t)__atomic_load_n(
 				&sh->handler_round_count, __ATOMIC_RELAXED);
 		if (!rx_round_end(sh, i, ok, t_notify, t_fetch,
@@ -241,6 +229,8 @@ static int run_receiver(int fd, const struct cfg *cfg, struct shm *sh)
 	rx_save_stats(sh, &p0, stat_recv, stat_wait);
 
 out:
+	if (epfd >= 0)
+		close(epfd);
 	if (have_uintr)
 		teardown_uintr(fd, uvec_fd);
 	free(buf);

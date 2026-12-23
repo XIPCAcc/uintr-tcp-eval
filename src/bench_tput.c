@@ -1,12 +1,15 @@
 /*
  * bench_tput.c - sustained TCP throughput benchmark for one notification
  * mechanism, selected at compile time:
- *   -DTPUT_EPOLL, -DTPUT_SIGIO, or -DTPUT_UINTR
+ *   -DTPUT_EPOLL, -DTPUT_SIGIO, -DTPUT_UINTR, -DTPUT_URING,
+ *   or -DTPUT_RECV (pure blocking recv sleep-wait control)
  *
  * The sender streams a fixed number of bytes over one TCP connection as fast
  * as the kernel accepts them. The receiver drains the socket in nonblocking
- * mode and uses the selected mechanism only to wait when no bytes remain.
- * Both processes count syscalls, notifications, CPU time and wall time.
+ * mode. In block state SIGIO/UINTR/io_uring wait with epoll_wait(); in spin
+ * state they use their own notification path: io_uring CQE polling or the
+ * SIGIO/UINTR handler flag. Both processes count syscalls, notifications,
+ * CPU time and wall time.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -33,8 +36,8 @@
 #include "bench_common.h"
 
 #if !defined(TPUT_EPOLL) && !defined(TPUT_SIGIO) && \
-    !defined(TPUT_UINTR) && !defined(TPUT_URING)
-#error "select one of TPUT_EPOLL, TPUT_SIGIO, TPUT_UINTR, TPUT_URING"
+    !defined(TPUT_UINTR) && !defined(TPUT_URING) && !defined(TPUT_RECV)
+#error "select one of TPUT_EPOLL, TPUT_SIGIO, TPUT_UINTR, TPUT_URING, TPUT_RECV"
 #endif
 
 struct tput_shm {
@@ -178,7 +181,7 @@ static void teardown_uintr(int fd, int uvec_fd)
 }
 #endif
 
-static int set_nonblocking(int fd)
+static int __attribute__((unused)) set_nonblocking(int fd)
 {
 	int fl = fcntl(fd, F_GETFL);
 
@@ -230,7 +233,8 @@ static int setup_sigio(int fd, int use_standard, sigset_t *sigset, int *signo)
 #endif
 
 #if !defined(TPUT_EPOLL) && !defined(TPUT_URING)
-static int wait_for_notification(struct tput_shm *sh, const struct tput_cfg *cfg,
+static int __attribute__((unused))
+wait_for_notification(struct tput_shm *sh, const struct tput_cfg *cfg,
 				 uint64_t deadline, uint64_t *wait_calls)
 {
 	if (cfg->state == RX_SPIN) {
@@ -303,9 +307,7 @@ static int run_receiver(int fd, const struct tput_cfg *cfg, struct tput_shm *sh)
 	struct proc_stat p0, p1;
 	uint64_t bytes = 0, recv_calls = 0, wait_calls = 0;
 	uint64_t t0, t1, deadline;
-#if defined(TPUT_EPOLL)
-	int epfd = -1;
-#endif
+	int epfd __attribute__((unused)) = -1;
 #if defined(TPUT_URING)
 	struct uring_min ring;
 	int have_uring = 0;
@@ -320,45 +322,50 @@ static int run_receiver(int fd, const struct tput_cfg *cfg, struct tput_shm *sh)
 		return 1;
 	}
 
+#if !defined(TPUT_RECV)
 	if (set_nonblocking(fd) < 0) {
 		perror("set_nonblocking");
 		free(buf);
 		return 1;
 	}
+#endif
 
 #if defined(TPUT_EPOLL)
-	epfd = epoll_create1(0);
+	epfd = epoll_reader_create(fd);
 	if (epfd < 0) {
-		perror("epoll_create1");
+		perror("epoll_reader_create");
 		free(buf);
 		return 1;
-	}
-	{
-		struct epoll_event ev;
-
-		memset(&ev, 0, sizeof(ev));
-		ev.events = EPOLLIN;
-		if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
-			perror("epoll_ctl");
-			close(epfd);
-			free(buf);
-			return 1;
-		}
 	}
 #elif defined(TPUT_SIGIO)
 	sigset_t sigset;
 	int sig = 0, have_sigio = 0;
 
-	if (setup_sigio(fd, cfg->sigio_standard, &sigset, &sig) < 0) {
-		free(buf);
-		return 1;
+	if (cfg->state == RX_BLOCK) {
+		epfd = epoll_reader_create(fd);
+		if (epfd < 0) {
+			perror("epoll_reader_create");
+			free(buf);
+			return 1;
+		}
+	} else {
+		if (setup_sigio(fd, cfg->sigio_standard, &sigset, &sig) < 0) {
+			free(buf);
+			return 1;
+		}
+		have_sigio = 1;
 	}
-	have_sigio = 1;
 #elif defined(TPUT_UINTR)
 	int uvec_fd = -1, have_uintr = 0;
-	{
-		unsigned int hflags = (cfg->state == RX_BLOCK) ?
-			UINTR_HANDLER_FLAG_WAITING_RECEIVER : 0;
+	if (cfg->state == RX_BLOCK) {
+		epfd = epoll_reader_create(fd);
+		if (epfd < 0) {
+			perror("epoll_reader_create");
+			free(buf);
+			return 1;
+		}
+	} else {
+		unsigned int hflags = 0;
 		int r = setup_uintr(fd, &uvec_fd, hflags);
 
 		if (r == 2) {
@@ -374,7 +381,14 @@ static int run_receiver(int fd, const struct tput_cfg *cfg, struct tput_shm *sh)
 		_stui();
 	}
 #elif defined(TPUT_URING)
-	{
+	if (cfg->state == RX_BLOCK) {
+		epfd = epoll_reader_create(fd);
+		if (epfd < 0) {
+			perror("epoll_reader_create");
+			free(buf);
+			return 1;
+		}
+	} else {
 		int r = uring_min_init(&ring, 16);
 
 		if (r < 0) {
@@ -404,6 +418,34 @@ static int run_receiver(int fd, const struct tput_cfg *cfg, struct tput_shm *sh)
 	t0 = rdtsc_now();
 	proc_stat_get(&p0);
 
+#if defined(TPUT_RECV)
+	while (!failed && bytes < cfg->total_bytes) {
+		size_t want = payload;
+		size_t left = (size_t)(cfg->total_bytes - bytes);
+		ssize_t n;
+
+		if (want > left)
+			want = left;
+		n = recv(fd, buf, want, 0);
+		recv_calls++;
+		if (n > 0) {
+			bytes += (uint64_t)n;
+			continue;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n == 0) {
+			fprintf(stderr, "receiver: peer closed at %llu/%llu bytes\n",
+				(unsigned long long)bytes,
+				(unsigned long long)cfg->total_bytes);
+			failed = 1;
+			break;
+		}
+		fprintf(stderr, "receiver: recv: %s\n", strerror(errno));
+		failed = 1;
+		break;
+	}
+#else
 	while (!failed && bytes < cfg->total_bytes) {
 		ssize_t n;
 
@@ -443,13 +485,9 @@ static int run_receiver(int fd, const struct tput_cfg *cfg, struct tput_shm *sh)
 
 #if defined(TPUT_EPOLL)
 		{
-			struct epoll_event ev;
-			int n;
+			int n = epoll_reader_wait(epfd, cfg->timeout_ms);
 
-			do {
-				n = epoll_wait(epfd, &ev, 1, cfg->timeout_ms);
-				wait_calls++;
-			} while (n < 0 && errno == EINTR);
+			wait_calls++;
 			if (n <= 0) {
 				fprintf(stderr, "epoll_wait: %s\n",
 					n == 0 ? "timeout" : strerror(errno));
@@ -458,38 +496,41 @@ static int run_receiver(int fd, const struct tput_cfg *cfg, struct tput_shm *sh)
 			}
 			__atomic_add_fetch(&sh->rx_notify_count, 1, __ATOMIC_RELAXED);
 		}
-#elif defined(TPUT_URING)
-		{
-			struct io_uring_cqe cqe;
-			int ret;
+#else
+# if defined(TPUT_SIGIO) || defined(TPUT_UINTR) || defined(TPUT_URING)
+		if (cfg->state == RX_BLOCK) {
+			int n = epoll_reader_wait(epfd, cfg->timeout_ms);
 
-			uring_min_prep_poll_in(&ring, fd, (uint64_t)bytes);
 			wait_calls++;
-			if (cfg->state == RX_BLOCK) {
-				ret = uring_min_submit_wait(&ring, 1,
-							    cfg->timeout_ms);
-				if (ret < 0) {
-					fprintf(stderr, "io_uring_enter: %s\n",
-						strerror(-ret));
-					failed = 1;
-					break;
-				}
-				if (!uring_min_peek_cqe(&ring, &cqe)) {
-					fprintf(stderr, "io_uring: timeout\n");
-					failed = 1;
-					break;
-				}
-			} else {
+			if (n <= 0) {
+				fprintf(stderr, "epoll_wait: %s\n",
+					n == 0 ? "timeout" : strerror(errno));
+				failed = 1;
+				break;
+			}
+			__atomic_add_fetch(&sh->rx_notify_count, 1,
+					   __ATOMIC_RELAXED);
+		} else {
+#  if defined(TPUT_URING)
+			{
+				struct io_uring_cqe cqe;
+				int ret;
+
+				uring_min_prep_poll_in(&ring, fd,
+						       (uint64_t)bytes);
+				wait_calls++;
 				ret = uring_min_submit(&ring, 1);
 				if (ret < 0) {
-					fprintf(stderr, "io_uring submit: %s\n",
+					fprintf(stderr,
+						"io_uring submit: %s\n",
 						strerror(-ret));
 					failed = 1;
 					break;
 				}
 				while (!uring_min_peek_cqe(&ring, &cqe)) {
 					if (rdtsc_now() > deadline) {
-						fprintf(stderr, "io_uring spin timeout\n");
+						fprintf(stderr,
+							"io_uring spin timeout\n");
 						failed = 1;
 						break;
 					}
@@ -497,34 +538,31 @@ static int run_receiver(int fd, const struct tput_cfg *cfg, struct tput_shm *sh)
 				}
 				if (failed)
 					break;
+				if (cqe.res < 0) {
+					fprintf(stderr,
+						"io_uring CQE error: %s\n",
+						strerror(-(int)cqe.res));
+					failed = 1;
+					break;
+				}
+				__atomic_add_fetch(&sh->rx_notify_count, 1,
+						   __ATOMIC_RELAXED);
 			}
-			if (cqe.res < 0) {
-				fprintf(stderr, "io_uring CQE error: %s\n",
-					strerror(-(int)cqe.res));
+#  else
+			if (wait_for_notification(sh, cfg, deadline,
+						  &wait_calls) < 0) {
+				fprintf(stderr,
+					"timeout waiting for notification at %llu bytes\n",
+					(unsigned long long)bytes);
 				failed = 1;
 				break;
 			}
-			__atomic_add_fetch(&sh->rx_notify_count, 1,
-					   __ATOMIC_RELAXED);
-		}
-#else
-# if defined(TPUT_SIGIO)
-		if (wait_for_notification(sh, cfg, deadline, &wait_calls) < 0) {
-			fprintf(stderr, "timeout waiting for notification at %llu bytes\n",
-				(unsigned long long)bytes);
-			failed = 1;
-			break;
-		}
-# else
-		if (wait_for_notification(sh, cfg, deadline, &wait_calls) < 0) {
-			fprintf(stderr, "timeout waiting for notification at %llu bytes\n",
-				(unsigned long long)bytes);
-			failed = 1;
-			break;
+#  endif
 		}
 # endif
 #endif
 	}
+#endif
 	t1 = rdtsc_now();
 	proc_stat_get(&p1);
 
@@ -543,10 +581,9 @@ static int run_receiver(int fd, const struct tput_cfg *cfg, struct tput_shm *sh)
 		__atomic_store_n(&sh->error, 1, __ATOMIC_RELEASE);
 	__atomic_store_n(&sh->done, 1, __ATOMIC_RELEASE);
 
-#if defined(TPUT_EPOLL)
 	if (epfd >= 0)
 		close(epfd);
-#elif defined(TPUT_SIGIO)
+#if defined(TPUT_SIGIO)
 	if (have_sigio) {
 		int fl = fcntl(fd, F_GETFL);
 
@@ -585,6 +622,8 @@ static void usage(const char *prog)
 		"sigio"
 #elif defined(TPUT_URING)
 		"uring"
+#elif defined(TPUT_RECV)
+		"recv"
 #else
 		"uintr"
 #endif
@@ -604,6 +643,9 @@ static int parse_args(int argc, char **argv, struct tput_cfg *c)
 	c->state = RX_SPIN;
 #elif defined(TPUT_URING)
 	c->mode_name = "uring";
+	c->state = RX_BLOCK;
+#elif defined(TPUT_RECV)
+	c->mode_name = "recv";
 	c->state = RX_BLOCK;
 #else
 	c->mode_name = "uintr";
@@ -658,15 +700,16 @@ static int parse_args(int argc, char **argv, struct tput_cfg *c)
 		}
 	}
 	if (c->state == (enum rx_state)-1) {
-#if defined(TPUT_EPOLL) || defined(TPUT_URING)
+#if defined(TPUT_EPOLL) || defined(TPUT_URING) || defined(TPUT_RECV)
 		c->state = RX_BLOCK;
 #else
 		c->state = RX_SPIN;
 #endif
 	}
-#if defined(TPUT_EPOLL)
+#if defined(TPUT_EPOLL) || defined(TPUT_RECV)
 	if (c->state != RX_BLOCK) {
-		fprintf(stderr, "epoll only supports --state block\n");
+		fprintf(stderr, "%s only supports --state block\n",
+			c->mode_name);
 		return -1;
 	}
 #endif

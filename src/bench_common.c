@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -328,6 +329,36 @@ int pin_cpu(int cpu)
 		return -1;
 	}
 	return 0;
+}
+
+int epoll_reader_create(int fd)
+{
+	struct epoll_event ev;
+	int epfd = epoll_create1(0);
+
+	if (epfd < 0)
+		return -1;
+	memset(&ev, 0, sizeof(ev));
+	ev.events = EPOLLIN;
+	if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+		int saved = errno;
+
+		close(epfd);
+		errno = saved;
+		return -1;
+	}
+	return epfd;
+}
+
+int epoll_reader_wait(int epfd, int timeout_ms)
+{
+	struct epoll_event ev;
+	int n;
+
+	do {
+		n = epoll_wait(epfd, &ev, 1, timeout_ms);
+	} while (n < 0 && errno == EINTR);
+	return n;
 }
 
 int read_uintr_mode_sysctl(void)
